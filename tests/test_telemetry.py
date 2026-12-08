@@ -63,11 +63,13 @@ def test_read_telemetry_uses_selected_device(monkeypatch):
         "getprop ro.mi.os.version.name": "OS2.0",
     }
 
-    async def run(*args):
-        assert args[0] == "shell"
-        return results[args[1]]
+    async def start(*args, **kwargs):
+        assert args[:-1] == ("adb", "-s", adb.serial, "shell")
+        process = AsyncMock(returncode=0)
+        process.communicate.return_value = (results[args[-1]].encode(), b"")
+        return process
 
-    monkeypatch.setattr(adb, "run", AsyncMock(side_effect=run))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
     sample = asyncio.run(read_telemetry(adb))
     assert (sample.model, sample.android_version, sample.hyperos_version) == ("POCO X6", "15", "OS2.0")
     assert sample.battery.percent == 73

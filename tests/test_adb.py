@@ -73,6 +73,21 @@ def test_failed_connect_leaves_selected_serial_unchanged(monkeypatch):
     assert adb.serial == "usb-serial"
 
 
+def test_mdns_discovery_uses_host_transport(monkeypatch):
+    adb = Adb("adb", serial="usb-serial")
+    process = AsyncMock(returncode=0)
+    process.communicate.return_value = (
+        b"List of discovered mdns services\nphone\t_adb-tls-pairing._tcp\t192.168.1.10:37123\n", b"",
+    )
+    start = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+
+    services = asyncio.run(adb.discover_wireless())
+
+    assert [service.endpoint for service in services] == ["192.168.1.10:37123"]
+    assert start.await_args.args == ("adb", "mdns", "services")
+
+
 def test_usb_switch_targets_usb_then_selects_wifi(monkeypatch):
     adb = Adb("adb")
     commands = []

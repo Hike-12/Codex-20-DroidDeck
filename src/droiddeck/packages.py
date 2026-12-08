@@ -126,9 +126,12 @@ async def force_stop(adb: Adb, name: str) -> str:
 
 async def clear_cache(adb: Adb, name: str) -> str:
     _check_mutable(name)
+    serial = adb.serial
     help_text = await adb.shell("pm", "help")
     if not re.search(r"^\s*clear\s+[^\r\n]*\[--cache-only\]", help_text, re.MULTILINE):
         raise AdbError("This device does not advertise cache-only clearing. Use the app's Storage settings.")
+    if adb.serial != serial:
+        raise AdbError("The selected device changed. Retry cache clearing on the intended device.")
     output = await adb.shell("pm", "clear", "--user", "0", "--cache-only", name)
     if output != "Success":
         raise AdbError(output or f"Android did not confirm clearing the cache for {name}.")

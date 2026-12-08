@@ -235,12 +235,11 @@ class Adb:
             raise AdbError("Could not find the phone's Wi-Fi IP. Connect the phone to Wi-Fi first.")
         await usb.run("tcpip", "5555")
         endpoint = f"{address}:5555"
-        for attempt in range(5):
+        for _ in range(4):
             try:
                 await self.connect_device(endpoint)
                 return endpoint
             except AdbError:
-                if attempt == 4:
-                    raise
                 await asyncio.sleep(0.5)
-        raise AssertionError("Unreachable connection retry state")
+        await self.connect_device(endpoint)
+        return endpoint

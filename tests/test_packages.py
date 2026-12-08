@@ -18,14 +18,18 @@ def test_parse_package_list_accepts_android_and_rejects_non_package_lines():
 def test_list_packages_combines_enabled_and_disabled(monkeypatch):
     adb = Adb("adb")
 
-    async def shell(*args):
-        assert args[:3] == ("pm", "list", "packages")
-        assert args[-2:] == ("--user", "0")
-        if args[3] == "-e":
-            return "package:android\npackage:com.example.app"
-        return "package:com.miui.analytics\npackage:com.miui.daemon"
+    outputs = {
+        "pm list packages -e --user 0": b"package:android\npackage:com.example.app",
+        "pm list packages -d --user 0": b"package:com.miui.analytics\npackage:com.miui.daemon",
+    }
 
-    monkeypatch.setattr(adb, "shell", AsyncMock(side_effect=shell))
+    async def start(*args, **kwargs):
+        assert args[:-1] == ("adb", "shell")
+        process = AsyncMock(returncode=0)
+        process.communicate.return_value = (outputs[args[-1]], b"")
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
     assert asyncio.run(list_packages(adb)) == [
         Package("android", True, Safety.PROTECTED),
         Package("com.example.app", True, Safety.CAUTION),
