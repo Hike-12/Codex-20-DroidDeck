@@ -72,6 +72,15 @@ def _transfer_path(path: str) -> PurePosixPath:
     return target
 
 
+async def list_files(adb: Adb, remote_folder: str = "/sdcard/Download") -> list[str]:
+    folder = _transfer_path(remote_folder)
+    output = await adb.run_bytes("shell", "find", str(folder), "-maxdepth", "1", "-type", "f", "-print0")
+    prefix = f"{folder}/"
+    files = (entry.removeprefix(prefix) for entry in output.decode("utf-8").split("\0")
+             if entry.startswith(prefix))
+    return sorted(set(files), key=str.casefold)
+
+
 async def push_file(adb: Adb, local_path: str | Path, remote_path: str = "/sdcard/Download") -> str:
     source = Path(local_path).expanduser().resolve()
     if not source.is_file():

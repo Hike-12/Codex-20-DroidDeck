@@ -9,8 +9,14 @@ description = "ADB command center backend for Android and HyperOS devices"
 requires-python = ">=3.11"
 dependencies = ["textual", "rich"]
 
+[project.scripts]
+droiddeck = "droiddeck.app:main"
+
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+droiddeck = ["styles.tcss"]

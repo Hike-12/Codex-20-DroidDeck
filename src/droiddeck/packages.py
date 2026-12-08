@@ -90,10 +90,11 @@ def _check_mutable(name: str) -> None:
         raise AdbError(f"{name} is a protected system package.")
 
 
-async def list_packages(adb: Adb) -> list[Package]:
+async def list_packages(adb: Adb, *, user_only: bool = False) -> list[Package]:
+    third_party = ("-3",) if user_only else ()
     enabled, disabled = await asyncio.gather(
-        adb.shell("pm", "list", "packages", "-e", "--user", "0"),
-        adb.shell("pm", "list", "packages", "-d", "--user", "0"),
+        adb.shell("pm", "list", "packages", "-e", *third_party, "--user", "0"),
+        adb.shell("pm", "list", "packages", "-d", *third_party, "--user", "0"),
     )
     enabled_names, disabled_names = parse_package_list(enabled), parse_package_list(disabled)
     return [Package(name, name not in disabled_names, package_safety(name))

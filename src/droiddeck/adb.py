@@ -127,6 +127,10 @@ class Adb:
         self.executable = executable or find_adb()
         self.serial = serial
 
+    def for_device(self, serial: str) -> "Adb":
+        """Create a client pinned to a single device for concurrent work."""
+        return Adb(self.executable, serial=serial)
+
     async def start(
         self, *args: str, device: bool = True, stdin: int | None = None
     ) -> asyncio.subprocess.Process:
@@ -223,7 +227,7 @@ class Adb:
                    and device.state == "device" and self.serial in (None, device.serial)]
         if len(devices) != 1:
             raise AdbError("Select one authorized USB device before switching to Wi-Fi.")
-        usb = Adb(self.executable, serial=devices[0].serial)
+        usb = self.for_device(devices[0].serial)
         try:
             routes = await usb.shell("ip", "route")
         except AdbError:

@@ -1,0 +1,177 @@
+$slate: #0d1117;
+$border: #30363d;
+$muted: #8b949e;
+$ink: #e6edf3;
+$cyan: #38bdf8;
+$warning: #f85149;
+$selection: #142b38;
+
+Screen {
+    background: $slate;
+    color: $ink;
+}
+
+#telemetry-bar, #keys {
+    height: 1;
+    padding: 0 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#brand {
+    width: auto;
+    color: $cyan;
+    text-style: bold;
+    margin-right: 2;
+}
+
+#device-badge {
+    width: auto;
+    max-width: 34%;
+    color: $muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#telemetry {
+    width: 1fr;
+    padding-left: 1;
+    text-align: right;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#keys {
+    color: $muted;
+    background: #161b22;
+}
+
+#tabs { height: 1fr; }
+
+TabbedContent > ContentTabs {
+    background: $slate;
+    border-top: solid $border;
+}
+
+ContentTab {
+    color: $muted;
+    background: $slate;
+    padding: 0 1;
+}
+
+ContentTab.-active, ContentTab:focus { color: $cyan; }
+Underline > .underline--bar { color: $cyan; background: $border; }
+
+TabPane { padding: 0 1; height: 1fr; }
+
+.section-bar {
+    height: 3;
+    align-vertical: middle;
+}
+
+.section-bar Input { width: 1fr; }
+.section-bar Button { margin-right: 1; }
+
+Input, SelectCurrent {
+    background: $slate;
+    color: $ink;
+    border: solid $border;
+}
+
+Input:focus, Select:focus SelectCurrent { border: solid $cyan; }
+Input > .input--placeholder { color: $muted; }
+Input > .input--cursor { color: $slate; background: $cyan; }
+
+Select { width: 14; }
+SelectOverlay { background: $slate; border: solid $border; }
+
+Button {
+    background: #161b22;
+    border: solid $border;
+    color: $ink;
+    min-width: 0;
+}
+
+Button:hover, Button:focus {
+    background: $selection;
+    color: $cyan;
+    border: solid $cyan;
+    text-style: none;
+}
+
+Button.-primary { color: $cyan; background: $selection; }
+Button.-error { color: $warning; background: $slate; border: solid $warning; }
+
+Button.compact {
+    height: 1;
+    border: none;
+    width: auto;
+    padding: 0 1;
+}
+
+Button.compact:focus, Button.compact:hover { border: none; }
+#filter { margin: 0 0 0 1; min-width: 17; }
+
+DataTable, RichLog {
+    height: 1fr;
+    background: $slate;
+    color: $ink;
+    border: solid $border;
+    scrollbar-size: 1 1;
+    scrollbar-color: $muted;
+    scrollbar-background: $slate;
+}
+
+DataTable:focus, RichLog:focus { border: solid $cyan; }
+DataTable > .datatable--header { background: #161b22; color: $muted; text-style: bold; }
+DataTable > .datatable--even-row { background: $slate; }
+DataTable > .datatable--odd-row { background: #111821; }
+DataTable > .datatable--cursor { background: $selection; color: $cyan; text-style: none; }
+DataTable > .datatable--hover { background: $selection; color: $ink; }
+
+.status, .section-label {
+    color: $muted;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#tools-layout { height: 1fr; }
+#quick-actions {
+    width: 28;
+    max-width: 42%;
+    padding: 1 1 0 0;
+    border-right: solid $border;
+}
+
+#quick-actions .tool {
+    width: 1fr;
+    margin-bottom: 1;
+    content-align: left middle;
+    text-overflow: ellipsis;
+}
+
+#file-browser { width: 1fr; padding-left: 1; }
+#remote-folder { max-width: 52%; text-overflow: ellipsis; }
+#log-level { margin-left: 1; }
+#services { height: 2fr; }
+#recents { height: 1fr; }
+#wireless .section-label { margin-top: 1; }
+
+ModalScreen { align: center middle; background: #000000 65%; }
+
+.dialog {
+    width: 54;
+    max-width: 96%;
+    height: auto;
+    padding: 1 2;
+    background: $slate;
+    border: solid $border;
+}
+
+.dialog-title { color: $cyan; text-style: bold; }
+.dialog-detail { color: $muted; margin-top: 1; }
+.field-label { color: $muted; margin-top: 1; }
+.dialog-error { height: 1; color: $warning; text-overflow: ellipsis; }
+.dialog-actions { height: 3; align-horizontal: right; }
+.dialog-actions Button { margin-left: 1; }
