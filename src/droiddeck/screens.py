@@ -8,6 +8,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static
 
+from .adb import validate_endpoint
+
 
 Result = TypeVar("Result")
 
@@ -103,5 +105,11 @@ class PairDialog(Dialog[tuple[str, str]]):
         code = self.query_one("#pair-code", Input).value
         if not endpoint or len(code) != 6 or not code.isascii() or not code.isdigit():
             self.query_one("#dialog-error", Static).update("Enter the pairing address and six digits.")
+            return
+        try:
+            validate_endpoint(endpoint)
+        except ValueError as exc:
+            self.query_one("#dialog-error", Static).update(str(exc))
+            self.query_one("#pair-endpoint", Input).focus()
             return
         self.dismiss((endpoint, code))

@@ -46,6 +46,9 @@ Screen {
     background: #161b22;
 }
 
+#keys-global, #keys-quit { width: auto; }
+#keys-context { width: 1fr; padding: 0 1; text-overflow: ellipsis; }
+
 #tabs { height: 1fr; }
 
 TabbedContent > ContentTabs {

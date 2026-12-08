@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from droiddeck.adb import Adb, AdbError
-from droiddeck.tools import launch_scrcpy, pull_file, push_file, stream_logcat, take_screenshot
+from droiddeck.tools import launch_scrcpy, list_files, pull_file, push_file, stream_logcat, take_screenshot
 
 
 def test_screenshot_preserves_png_bytes(tmp_path, monkeypatch):
@@ -72,6 +72,14 @@ def test_transfers_keep_spaces_and_validate_remote_paths(tmp_path, monkeypatch):
         (("push", str(file), "/sdcard/Download/"), {"timeout": None}),
         (("pull", "/sdcard/DCIM/Camera/my photo.jpg", str(file)), {"timeout": None}),
     ]
+
+
+def test_file_listing_keeps_spaces_and_brackets(monkeypatch):
+    adb = Adb("adb")
+    run = AsyncMock(return_value=b"/sdcard/Download/my photo.jpg\0/sdcard/Download/[photo].jpg\0")
+    monkeypatch.setattr(adb, "run_bytes", run)
+    assert asyncio.run(list_files(adb)) == ["[photo].jpg", "my photo.jpg"]
+    run.assert_awaited_once_with("shell", "find", "/sdcard/Download", "-maxdepth", "1", "-type", "f", "-print0")
 
 
 def test_closing_logcat_generator_reaps_process(monkeypatch):

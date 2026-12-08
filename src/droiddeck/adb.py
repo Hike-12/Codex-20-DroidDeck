@@ -71,7 +71,7 @@ def parse_devices(output: str) -> list[Device]:
     return devices
 
 
-def _validate_endpoint(endpoint: str) -> None:
+def validate_endpoint(endpoint: str) -> None:
     match = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9][a-zA-Z0-9.-]*):([0-9]{1,5})", endpoint)
     if not match or not 1 <= int(match[2]) <= 65535:
         raise ValueError("Enter a host and port, for example 192.168.1.10:37123.")
@@ -90,7 +90,7 @@ def parse_mdns_services(output: str) -> list[WirelessService]:
         if service_type not in {"_adb-tls-pairing._tcp", "_adb-tls-connect._tcp", "_adb._tcp"}:
             continue
         try:
-            _validate_endpoint(endpoint)
+            validate_endpoint(endpoint)
         except ValueError:
             continue
         services.append(WirelessService(name, service_type, endpoint))
@@ -186,7 +186,7 @@ class Adb:
         return parse_mdns_services(output)
 
     async def pair_device(self, host_port: str, code: str) -> str:
-        _validate_endpoint(host_port)
+        validate_endpoint(host_port)
         if not re.fullmatch(r"[0-9]{6}", code):
             raise ValueError("Enter the six-digit code shown on the phone.")
         output = await self.run("pair", host_port, device=False, input_data=f"{code}\n".encode())
@@ -195,7 +195,7 @@ class Adb:
         return output
 
     async def connect_device(self, host_port: str) -> str:
-        _validate_endpoint(host_port)
+        validate_endpoint(host_port)
         output = await self.run("connect", host_port, device=False)
         if not output.lower().startswith(("connected to ", "already connected to ")):
             raise AdbError(output or "ADB did not confirm the connection.")
@@ -212,7 +212,7 @@ class Adb:
                 raise AdbError("Select one wireless device to disconnect.")
             host_port = wireless[0]
         if not host_port.endswith(("._adb-tls-connect._tcp", "._adb-tls-connect._tcp.")):
-            _validate_endpoint(host_port)
+            validate_endpoint(host_port)
         elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", host_port):
             raise ValueError("Invalid ADB device serial.")
         output = await self.run("disconnect", host_port, device=False)
