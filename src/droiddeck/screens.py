@@ -80,7 +80,7 @@ class PairDialog(Dialog[tuple[str, str]]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
             yield Static("Pair Wireless ADB", classes="dialog-title")
-            yield Static("Open Wireless debugging → Pair device with pairing code.", classes="dialog-detail")
+            yield Static("Use the pairing address shown on the phone.", classes="dialog-detail")
             yield Static("IP:Port", classes="field-label")
             yield Input(self.endpoint, placeholder="192.168.1.10:37123", id="pair-endpoint")
             yield Static("6-digit Code", classes="field-label")

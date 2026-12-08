@@ -36,24 +36,24 @@ def test_invalid_screenshot_creates_no_file(tmp_path, monkeypatch):
 
 def test_scrcpy_uses_the_selected_serial_and_adb(monkeypatch):
     monkeypatch.setattr("droiddeck.tools.shutil.which", lambda name: "scrcpy.exe")
-    popen = Mock()
-    monkeypatch.setattr(subprocess, "Popen", popen)
     adb = Adb("adb.exe", serial="192.168.1.10:5555")
 
-    assert launch_scrcpy(adb) is popen.return_value
+    spawn = AsyncMock()
+    monkeypatch.setattr(adb.children, "spawn", spawn)
+    assert asyncio.run(launch_scrcpy(adb)) is spawn.return_value
 
-    assert popen.call_args.args == (["scrcpy.exe", "--serial", "192.168.1.10:5555"],)
-    assert popen.call_args.kwargs["env"]["ADB"] == "adb.exe"
+    assert spawn.await_args.args == ("scrcpy.exe", "--serial", "192.168.1.10:5555")
+    assert spawn.await_args.kwargs["env"]["ADB"] == "adb.exe"
     if sys.platform == "win32":
-        assert popen.call_args.kwargs["creationflags"] & subprocess.DETACHED_PROCESS
+        assert spawn.await_args.kwargs["creationflags"] & subprocess.DETACHED_PROCESS
     else:
-        assert popen.call_args.kwargs["start_new_session"]
+        assert spawn.await_args.kwargs["start_new_session"]
 
 
 def test_missing_scrcpy_returns_windows_install_command(monkeypatch):
     monkeypatch.setattr("droiddeck.tools.shutil.which", lambda name: None)
     monkeypatch.setattr(sys, "platform", "win32")
-    assert launch_scrcpy(Adb("adb")) == "winget install --exact Genymobile.scrcpy"
+    assert asyncio.run(launch_scrcpy(Adb("adb"))) == "winget install --exact Genymobile.scrcpy"
 
 
 def test_transfers_keep_spaces_and_validate_remote_paths(tmp_path, monkeypatch):

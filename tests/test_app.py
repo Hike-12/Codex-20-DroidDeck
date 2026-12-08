@@ -1,9 +1,10 @@
 import asyncio
 import json
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
-from textual.widgets import DataTable, Input, Static
+from textual.widgets import DataTable, Input, RichLog, Static
 
 from droiddeck.adb import Adb, AdbError, Device, WirelessService
 from droiddeck.app import DroidDeckApp
@@ -251,3 +252,114 @@ def test_log_pause_export_and_disconnect(deck, monkeypatch):
             assert app.target is None
 
     asyncio.run(verify())
+
+
+def test_reconnect_after_wireless_sleep(deck, monkeypatch):
+    app, adb = deck
+
+    async def verify():
+        async with app.run_test() as pilot:
+            await app.jobs["telemetry"].wait()
+            stats = app.last_sample
+            monkeypatch.setattr("droiddeck.app.read_telemetry", AsyncMock(side_effect=AdbError("error: closed")))
+            app.refresh_device()
+            await app.jobs["telemetry"].wait()
+            assert str(app.query_one("#device-badge", Static).content) == "OFFLINE"
+            assert "k Reconnect" in str(app.query_one("#keys-global", Static).content)
+            monkeypatch.setattr("droiddeck.app.read_telemetry", AsyncMock(return_value=stats))
+            await pilot.press("k")
+            await app.jobs["connection"].wait()
+            await app.jobs["telemetry"].wait()
+            assert adb.connect_calls == [ENDPOINT]
+            assert app.target.serial == ENDPOINT
+            assert app.offline_serial is None
+
+    asyncio.run(verify())
+
+
+def test_cached_filters_rescan_and_stable_cursor_after_disable(deck, monkeypatch):
+    app, _ = deck
+    names = [f"com.example.{'longname' * 14}{i:03}" for i in range(150)]
+    inventory = {name: Package(name, True, Safety.CAUTION) for name in names}
+
+    async def scan(target, *, user_only=False):
+        return list(inventory.values())
+
+    async def disable(target, name):
+        inventory[name] = Package(name, False, Safety.CAUTION)
+
+    scans = AsyncMock(side_effect=scan)
+    monkeypatch.setattr("droiddeck.app.list_packages", scans)
+    monkeypatch.setattr("droiddeck.app.disable_package", disable)
+
+    async def verify():
+        async with app.run_test(size=(100, 30)) as pilot:
+            await app.jobs["telemetry"].wait()
+            await app.jobs["packages"].wait()
+            table = app.query_one("#packages", DataTable)
+            await pilot.press("slash", "a", "escape", "f", "f", "f", "f")
+            assert scans.await_count == 2
+            await pilot.press("r")
+            await app.jobs["packages"].wait()
+            assert scans.await_count == 4
+            table.move_cursor(row=110)
+            await pilot.pause()
+            table.scroll_to(y=100, animate=False, immediate=True)
+            before = table.scroll_offset
+            assert before.y > 0
+            assert "…" in str(table.get_row_at(110)[-1])
+            assert table.max_scroll_x == 0
+            await pilot.press("d")
+            await pilot.click("#confirm")
+            await app.jobs["packages"].wait()
+            await pilot.pause()
+            assert (app._selected_key("#packages"), table.cursor_row, table.scroll_offset) == (names[110], 110, before)
+            assert table.get_row_at(110)[0] == "DISABLED"
+
+    asyncio.run(verify())
+
+
+def test_quit_reaps_real_streaming_child_and_batches_log_writes(deck, monkeypatch):
+    from droiddeck.tools import stream_logcat
+
+    app, adb = deck
+    monkeypatch.setattr("droiddeck.app.stream_logcat", stream_logcat)
+    processes = []
+
+    async def spawn_log(client, *args, **kwargs):
+        assert args[:3] == ("logcat", "-v", "time")
+        process = await client.children.spawn(
+            sys.executable, "-u", "-c",
+            "import time; print('\\n'.join(str(i) for i in range(120))); time.sleep(60)",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **kwargs,
+        )
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(Adb, "start", spawn_log)
+
+    async def verify():
+        async with app.run_test(size=(100, 30)) as pilot:
+            await app.jobs["telemetry"].wait()
+            view = app.query_one("#log-output", RichLog)
+            writes = []
+            write = view.write
+
+            def record(batch):
+                writes.append(batch)
+                return write(batch)
+
+            monkeypatch.setattr(view, "write", record)
+            await pilot.press("3")
+            async with asyncio.timeout(5):
+                while not writes or not writes[-1].endswith("119"):
+                    await asyncio.sleep(0.02)
+            assert len(writes) < 5
+            assert "\n".join(writes).splitlines() == list(map(str, range(120)))
+            assert processes[0].returncode is None
+            assert processes[0] in adb.children.active
+            await pilot.press("q")
+        assert processes[0].returncode is not None
+        assert not adb.children.active
+
+    asyncio.run(asyncio.wait_for(verify(), 15))

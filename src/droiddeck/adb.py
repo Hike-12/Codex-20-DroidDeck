@@ -120,16 +120,68 @@ def parse_wifi_ip(routes: str, wifi_dump: str = "") -> str | None:
     return None
 
 
+class ChildProcesses:
+    """Own the client processes for one DroidDeck session, across device switches."""
+
+    def __init__(self) -> None:
+        self.active: dict[asyncio.subprocess.Process, asyncio.Task] = {}
+        self.closing = False
+
+    async def spawn(self, *command: str, **options) -> asyncio.subprocess.Process:
+        if self.closing:
+            raise AdbError("DroidDeck is closing.")
+        # Cancellation can land after Windows creates the child but before
+        # asyncio returns its handle. Finish spawning so the child can be reaped.
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(*command, **options))
+        try:
+            process = await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            process = await launch
+            self.kill(process)
+            await process.communicate()
+            raise
+        if self.closing:
+            self.kill(process)
+            await process.communicate()
+            raise AdbError("DroidDeck is closing.")
+        if process.returncode is None:
+            waiter = asyncio.create_task(process.wait())
+            self.active[process] = waiter
+            waiter.add_done_callback(lambda _: self.active.pop(process, None))
+        return process
+
+    @staticmethod
+    def kill(process: asyncio.subprocess.Process) -> None:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+
+    async def close(self) -> None:
+        self.closing = True
+        children = list(self.active.items())
+        for process, _ in children:
+            self.kill(process)
+        # Called after the reading workers finish. Drain any residual pipes
+        # before awaiting exit (wait alone can block on a full pipe).
+        await asyncio.gather(*(process.communicate() for process, _ in children))
+        await asyncio.gather(*(waiter for _, waiter in children))
+
+
 class Adb:
     """An ADB client optionally bound to a device serial via `adb -s`."""
 
     def __init__(self, executable: str | None = None, *, serial: str | None = None) -> None:
         self.executable = executable or find_adb()
         self.serial = serial
+        self.children = ChildProcesses()
 
     def for_device(self, serial: str) -> "Adb":
         """Create a client pinned to a single device for concurrent work."""
-        return Adb(self.executable, serial=serial)
+        client = Adb(self.executable, serial=serial)
+        client.children = self.children
+        return client
 
     async def start(
         self, *args: str, device: bool = True, stdin: int | None = None
@@ -138,7 +190,7 @@ class Adb:
         if device and self.serial:
             command.extend(("-s", self.serial))
         try:
-            return await asyncio.create_subprocess_exec(
+            return await self.children.spawn(
                 *command, *args, stdin=stdin,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )

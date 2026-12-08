@@ -40,7 +40,7 @@ async def take_screenshot(adb: Adb, *, directory: Path | None = None) -> Path:
     return path
 
 
-def launch_scrcpy(adb: Adb) -> subprocess.Popen[bytes] | str:
+async def launch_scrcpy(adb: Adb) -> asyncio.subprocess.Process | str:
     """Start detached mirroring, or return platform-specific installation guidance."""
     executable = shutil.which("scrcpy")
     if executable is None:
@@ -55,8 +55,8 @@ def launch_scrcpy(adb: Adb) -> subprocess.Popen[bytes] | str:
         command.extend(("--serial", adb.serial))
     env = dict(os.environ, ADB=adb.executable)
     try:
-        return subprocess.Popen(
-            command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        return await adb.children.spawn(
+            *command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
             if sys.platform == "win32" else 0,
             start_new_session=sys.platform != "win32",

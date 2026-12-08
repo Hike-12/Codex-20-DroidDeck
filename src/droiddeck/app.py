@@ -23,6 +23,7 @@ from .packages import (
     install_apk, list_packages,
 )
 from .screens import ConfirmDialog, PairDialog, ValueDialog
+from .tables import InventoryTable, middle_truncate
 from .telemetry import Telemetry, read_telemetry
 from .tools import launch_scrcpy, list_files, pull_file, push_file, stream_logcat, take_screenshot
 
@@ -32,7 +33,8 @@ FILTERS = ("Bloatware Only", "All User Apps", "Disabled", "All")
 SAFETY_LABEL = {Safety.SAFE: "Safe", Safety.CAUTION: "Caution", Safety.PROTECTED: "System"}
 DOWNLOADS = "/sdcard/Download"
 CAMERA = "/sdcard/DCIM/Camera"
-LOG_LIMIT = 1000
+LOG_LIMIT = 1500
+LOG_BATCH = 200
 
 
 class DroidDeckApp(App[None]):
@@ -46,7 +48,7 @@ class DroidDeckApp(App[None]):
         ("space", "command('space')", "Toggle"), ("d", "command('toggle')", "Enable or disable"),
         ("x", "command('stop')", "Force stop"), ("c", "command('clear')", "Clear"),
         ("a", "command('install')", "Install APK"), ("w", "command('usb-wifi')", "USB to Wi-Fi"),
-        ("u", "command('push')", "Push"), ("r", "command('pull')", "Pull"),
+        ("u", "command('push')", "Push"), ("r", "command('rescan_or_pull')", "Rescan / Pull"),
         ("e", "command('export')", "Export"), ("k", "command('connect')", "Connect"),
         ("escape", "blur_input", "Finish editing"),
     ]
@@ -68,12 +70,15 @@ class DroidDeckApp(App[None]):
         self.packages: dict[str, Package] = {}
         self.user_packages: set[str] = set()
         self.package_filter = 3
+        self.package_groups: tuple[list[str], ...] = ([], [], [], [])
+        self.search_names: dict[str, str] = {}
         self.services: dict[str, WirelessService] = {}
         self.remote_folder = DOWNLOADS
         self.log_package: str | None = None
         self.log_level = "V"
         self.log_paused = False
         self.log_lines: deque[str] = deque(maxlen=LOG_LIMIT)
+        self.pending_logs: deque[str] = deque(maxlen=LOG_LIMIT)
         self.log_worker: Worker[None] | None = None
         self.jobs: dict[str, Worker[None]] = {}
         self.ready = False
@@ -89,7 +94,7 @@ class DroidDeckApp(App[None]):
                 with Horizontal(classes="section-bar"):
                     yield Input(placeholder="Filter packages", id="app-search")
                     yield Button("All", id="filter", classes="compact")
-                yield DataTable(id="packages", cursor_type="row", zebra_stripes=True)
+                yield InventoryTable(id="packages", cursor_type="row", zebra_stripes=True)
                 yield Static("Connect a device to list packages.", id="package-status", classes="status")
 
             with TabPane("[2] Quick Tools & Files", id="tools"):
@@ -105,7 +110,7 @@ class DroidDeckApp(App[None]):
                             yield Button(DOWNLOADS, id="remote-folder", classes="compact")
                             yield Button("u  Push", id="push", classes="compact")
                             yield Button("r  Pull to Desktop", id="pull", classes="compact")
-                        yield DataTable(id="files", cursor_type="row", show_header=False)
+                        yield InventoryTable(id="files", cursor_type="row", show_header=False)
                         yield Static("Connect a device to browse files.", id="file-status", classes="status")
 
             with TabPane("[3] Live Logcat", id="logs"):
@@ -133,15 +138,17 @@ class DroidDeckApp(App[None]):
             yield Static("q Quit", id="keys-quit")
 
     def on_mount(self) -> None:
-        self.query_one("#packages", DataTable).add_columns("STATE", "SAFETY", "APP NAME / PACKAGE")
-        self.query_one("#files", DataTable).add_column("Filename")
+        table = self.query_one("#packages", InventoryTable)
+        for label, width in (("STATE", 8), ("SAFETY", 7), ("APP NAME / PACKAGE", 32)):
+            table.add_column(label, width=width)
+        self.query_one("#files", InventoryTable).add_column("Filename", width=32)
         self.query_one("#services", DataTable).add_columns("TYPE", "ADDRESS", "SERVICE")
         self.query_one("#recents", DataTable).add_column("Address")
         if self.adb is None:
             try:
                 self.adb = Adb()
             except AdbError as exc:
-                self.notify(str(exc), severity="error", timeout=12, markup=False)
+                self._toast(str(exc), severity="error", timeout=12)
         try:
             saved = json.loads(self.recent_path.read_text(encoding="utf-8"))
             if isinstance(saved, list):
@@ -153,7 +160,18 @@ class DroidDeckApp(App[None]):
         self._activate_tab("apps")
         self.set_interval(3, self.refresh_device)
         self.set_interval(5, self.refresh_wireless)
+        self.log_timer = self.set_interval(0.1, self._flush_logs, pause=True)
         self.refresh_device()
+
+    async def on_unmount(self) -> None:
+        self.ready = False
+        workers = tuple(self.workers)
+        for worker in workers:
+            if not worker.is_cancelled:
+                worker.cancel()
+        await asyncio.gather(*(worker.wait() for worker in workers), return_exceptions=True)
+        if self.adb is not None:
+            await self.adb.children.close()
 
     @property
     def active_tab(self) -> str:
@@ -187,8 +205,8 @@ class DroidDeckApp(App[None]):
         if command in {"pair", "screenshot", "mirror"}:
             return True
         allowed = {
-            "apps": {"search", "filter", "space", "toggle", "stop", "clear"},
-            "tools": {"install", "usb-wifi", "push", "pull", "filter"},
+            "apps": {"rescan_or_pull", "search", "filter", "space", "toggle", "stop", "clear"},
+            "tools": {"rescan_or_pull", "install", "usb-wifi", "push", "pull", "filter"},
             "logs": {"space", "clear", "export"},
             "wireless": {"connect"},
         }
@@ -211,7 +229,7 @@ class DroidDeckApp(App[None]):
 
     def _activate_tab(self, tab: str) -> None:
         hints = {
-            "apps": "/ Search · f Filter · Space Toggle · x Stop · c Cache",
+            "apps": "/ Search · f Filter · r Rescan · d Toggle · x Stop · c Cache",
             "tools": "s Shot · m scrcpy · a APK · w USB→Wi-Fi · u Push · r Pull",
             "logs": "Space Pause/Resume · c Clear · e Export",
             "wireless": "Enter Select · k Connect",
@@ -225,17 +243,35 @@ class DroidDeckApp(App[None]):
         elif tab == "wireless":
             self.refresh_wireless()
 
+    @staticmethod
+    def _transport_lost(error: AdbError) -> bool:
+        message = str(error).casefold()
+        return any(term in message for term in ("device offline", "closed", "no devices/emulators",
+                                                 "connection reset", "broken pipe", "disconnected")) or (
+            "device" in message and "not found" in message
+        )
+
+    def _toast(self, message: str, *, severity="information", timeout=None) -> None:
+        line = " ".join(message.splitlines())
+        self.notify(middle_truncate(line, max(8, self.size.width - 5)), severity=severity,
+                    timeout=timeout, markup=False)
+
     def _job(self, group: str, task: Callable[[], Awaitable[None]]) -> None:
         if (worker := self.jobs.get(group)) is not None and not worker.is_finished:
             return
+
+        owner = self.target
 
         async def run() -> None:
             try:
                 await task()
             except (AdbError, OSError, ValueError) as exc:
-                self.notify(str(exc), severity="error", markup=False)
+                if (group in {"packages", "device-tool", "package-action"} and owner is self.target
+                        and owner is not None and isinstance(exc, AdbError) and self._transport_lost(exc)):
+                    self._mark_offline(owner)
+                self._toast(str(exc), severity="error")
 
-        self.jobs[group] = self.run_worker(run(), group=group)
+        self.jobs[group] = self.run_worker(run, group=group)
 
     def refresh_device(self) -> None:
         if self.adb is not None:
@@ -304,8 +340,8 @@ class DroidDeckApp(App[None]):
         self._set_text("#telemetry", "BAT -- · RAM -- · FREE --")
         self.packages.clear()
         self.user_packages.clear()
-        self._render_packages()
-        self.query_one("#files", DataTable).clear()
+        self._index_packages()
+        self.query_one("#files", InventoryTable).load_rows([])
         self._set_text("#file-status", "Loading files…" if device else "Connect a device to browse files.")
         self._clear_log()
         self._stop_logs()
@@ -334,7 +370,7 @@ class DroidDeckApp(App[None]):
 
     def _require_target(self) -> Adb | None:
         if self.target is None:
-            self.notify("Connect a device first.", severity="warning")
+            self._toast("Connect a device first.", severity="warning")
         return self.target
 
     def refresh_packages(self) -> None:
@@ -346,28 +382,39 @@ class DroidDeckApp(App[None]):
                 if self.target is target:
                     self.packages = {package.name: package for package in packages}
                     self.user_packages = {package.name for package in user_apps}
-                    self._render_packages()
+                    self._index_packages()
 
+            if previous := self.jobs.pop("packages", None):
+                if not previous.is_finished:
+                    previous.cancel()
             self._job("packages", refresh)
 
+    def _index_packages(self) -> None:
+        names = list(self.packages)
+        self.search_names = {name: name.casefold() for name in names}
+        self.package_groups = (
+            [name for name in names if name in HYPEROS_SAFETY and self.packages[name].safety is not Safety.PROTECTED],
+            [name for name in names if name in self.user_packages],
+            [name for name in names if not self.packages[name].enabled],
+            names,
+        )
+        records = ((p.name, ("ENABLED" if p.enabled else "DISABLED", SAFETY_LABEL[p.safety], p.name))
+                   for p in self.packages.values())
+        table = self.query_one("#packages", InventoryTable)
+        table.load_rows(records, self._matching_names())
+        self._package_status(table)
+
+    def _matching_names(self) -> list[str]:
+        search = self.query_one("#app-search", Input).value.strip().casefold()
+        names = self.package_groups[self.package_filter]
+        return [name for name in names if search in self.search_names[name]] if search else names
+
     def _render_packages(self) -> None:
-        table = self.query_one("#packages", DataTable)
-        selected = self._selected_row("#packages")
-        table.clear()
-        search = self.query_one("#app-search", Input).value.casefold().strip()
-        mode = FILTERS[self.package_filter]
-        for name, package in self.packages.items():
-            if search not in name.casefold():
-                continue
-            if mode == "Bloatware Only" and (name not in HYPEROS_SAFETY or package.safety is Safety.PROTECTED):
-                continue
-            if mode == "All User Apps" and name not in self.user_packages:
-                continue
-            if mode == "Disabled" and package.enabled:
-                continue
-            table.add_row("ENABLED" if package.enabled else "DISABLED", SAFETY_LABEL[package.safety], name, key=name)
-            if selected and selected[-1] == name:
-                table.move_cursor(row=table.row_count - 1, scroll=False)
+        table = self.query_one("#packages", InventoryTable)
+        table.show_rows(self._matching_names())
+        self._package_status(table)
+
+    def _package_status(self, table: DataTable) -> None:
         status = (f"{table.row_count} of {len(self.packages)} packages" if self.target is not None
                   else "Connect a device to list packages.")
         self._set_text("#package-status", status)
@@ -388,12 +435,12 @@ class DroidDeckApp(App[None]):
 
     def _package_action(self, action: str) -> None:
         target = self._require_target()
-        selected = self._selected_row("#packages")
+        selected = self._selected_key("#packages")
         if target is None or selected is None:
             return
-        package = self.packages[selected[-1]]
+        package = self.packages[selected]
         if package.safety is Safety.PROTECTED and (action != "toggle" or package.enabled):
-            self.notify(f"{package.name} is a protected system package.", severity="warning")
+            self._toast(f"{package.name} is a protected system package.", severity="warning")
             return
         if action == "toggle":
             title, operation = ("Disable", disable_package) if package.enabled else ("Enable", enable_package)
@@ -406,7 +453,9 @@ class DroidDeckApp(App[None]):
             if self.target is not target:
                 raise AdbError("The selected device changed. Select the package again.")
             await operation(target, package.name)
-            self.notify(f"{title} completed for {package.name}.")
+            verb = {"Disable": "Disabled", "Enable": "Enabled", "Force Stop": "Stopped", "Clear Cache": "Cleared cache for"}[title]
+            suffix = " · reversible" if action == "toggle" else ""
+            self._toast(f"{verb} {middle_truncate(package.name, 38)}{suffix}")
             if action == "toggle":
                 self.refresh_packages()
 
@@ -424,14 +473,14 @@ class DroidDeckApp(App[None]):
                 files = await list_files(target, folder)
             except AdbError as exc:
                 if self.target is target and self.remote_folder == folder:
-                    self._set_text("#file-status", str(exc))
+                    if self._transport_lost(exc):
+                        self._mark_offline(target)
+                    else:
+                        self._set_text("#file-status", str(exc))
                 return
             if self.target is target and self.remote_folder == folder:
-                table = self.query_one("#files", DataTable)
-                table.clear()
-                for name in files:
-                    label = name.replace("\r", "\\r").replace("\n", "\\n")
-                    table.add_row(Text(label), key=name)
+                table = self.query_one("#files", InventoryTable)
+                table.load_rows((name, (Text(name.replace("\r", "\\r").replace("\n", "\\n")),)) for name in files)
                 self._set_text("#file-status", f"{len(files)} files" if files else "No files in this folder.")
 
         self._job("files", refresh)
@@ -439,7 +488,7 @@ class DroidDeckApp(App[None]):
     def _switch_folder(self) -> None:
         self.remote_folder = CAMERA if self.remote_folder == DOWNLOADS else DOWNLOADS
         self.query_one("#remote-folder", Button).label = self.remote_folder
-        self.query_one("#files", DataTable).clear()
+        self.query_one("#files", InventoryTable).load_rows([])
         if worker := self.jobs.pop("files", None):
             worker.cancel()
         self.refresh_files()
@@ -454,17 +503,17 @@ class DroidDeckApp(App[None]):
             if self.target is not target:
                 raise AdbError("The selected device changed. Retry on the intended device.")
             if action == "screenshot":
-                self.notify(f"Saved {await take_screenshot(target, directory=self.desktop)}", markup=False)
+                self._toast(f"Saved {await take_screenshot(target, directory=self.desktop)}")
             elif action == "mirror":
-                result = launch_scrcpy(target)
-                self.notify(result if isinstance(result, str) else "Started scrcpy.")
+                result = await launch_scrcpy(target)
+                self._toast(result if isinstance(result, str) else "Started scrcpy.")
             elif action == "install":
                 await install_apk(target, path)
-                self.notify(f"Installed {Path(path).name}.", markup=False)
+                self._toast(f"Installed {Path(path).name}.")
                 self.refresh_packages()
             elif action == "push":
                 await push_file(target, path, folder)
-                self.notify(f"Pushed {Path(path).name} to {folder}.", markup=False)
+                self._toast(f"Pushed {Path(path).name} to {folder}.")
                 self.refresh_files()
             elif action == "pull":
                 destination = self.desktop / path
@@ -472,7 +521,7 @@ class DroidDeckApp(App[None]):
                     raise ValueError(f"Cannot save {path} to Desktop. Check the filename and existing files.")
                 self.desktop.mkdir(parents=True, exist_ok=True)
                 await pull_file(target, str(PurePosixPath(folder, path)), destination)
-                self.notify(f"Saved {destination}", markup=False)
+                self._toast(f"Saved {destination}")
 
         if action in {"install", "push"}:
             title = "Install APK" if action == "install" else "Push File"
@@ -497,18 +546,30 @@ class DroidDeckApp(App[None]):
                     async for line in stream:
                         if self.target is target and not self.log_paused:
                             self.log_lines.append(line)
-                            self.query_one("#log-output", RichLog).write(line)
+                            self.pending_logs.append(line)
                         lines_read += 1
-                        if lines_read % 40 == 0:
+                        if lines_read % 64 == 0:
                             await asyncio.sleep(0)
             except (AdbError, OSError, ValueError) as exc:
                 if self.target is target:
-                    self._set_text("#log-status", str(exc))
+                    if isinstance(exc, AdbError) and self._transport_lost(exc):
+                        self._mark_offline(target)
+                    else:
+                        self._set_text("#log-status", str(exc))
                 return
             if self.target is target:
                 self._set_text("#log-status", "Stream ended · Space to restart")
 
-        self.log_worker = self.run_worker(follow(), group="logcat")
+        self.log_worker = self.run_worker(follow, group="logcat")
+        self.log_timer.resume()
+
+    def _flush_logs(self) -> None:
+        if self.active_tab == "logs" and self.pending_logs and not self.log_paused:
+            count = min(LOG_BATCH, len(self.pending_logs))
+            batch = "\n".join(self.pending_logs.popleft() for _ in range(count))
+            self.query_one("#log-output", RichLog).write(batch)
+        if not self.pending_logs and (self.log_worker is None or self.log_worker.is_finished):
+            self.log_timer.pause()
 
     def _stop_logs(self) -> None:
         if self.log_worker is not None:
@@ -516,6 +577,7 @@ class DroidDeckApp(App[None]):
             self.log_worker = None
 
     def _clear_log(self) -> None:
+        self.pending_logs.clear()
         self.log_lines.clear()
         self.query_one("#log-output", RichLog).clear()
 
@@ -551,7 +613,7 @@ class DroidDeckApp(App[None]):
 
     def _export_log(self) -> None:
         if not self.log_lines:
-            self.notify("No log lines to export.", severity="warning")
+            self._toast("No log lines to export.", severity="warning")
             return
         lines = tuple(self.log_lines)
 
@@ -563,7 +625,7 @@ class DroidDeckApp(App[None]):
             return output
 
         async def perform() -> None:
-            self.notify(f"Saved {await asyncio.to_thread(write)}", markup=False)
+            self._toast(f"Saved {await asyncio.to_thread(write)}")
 
         self._job("export", perform)
 
@@ -605,18 +667,18 @@ class DroidDeckApp(App[None]):
             pending.write_text(json.dumps(self.recent), encoding="utf-8")
             pending.replace(self.recent_path)
         except OSError as exc:
-            self.notify(f"Could not save recent Wi-Fi endpoints. {exc}", severity="warning", markup=False)
+            self._toast(f"Could not save recent Wi-Fi endpoints. {exc}", severity="warning")
 
     def _require_adb(self) -> Adb | None:
         if self.adb is None:
-            self.notify("Install Android SDK Platform-Tools and restart DroidDeck.", severity="warning")
+            self._toast("Install Android SDK Platform-Tools and restart DroidDeck.", severity="warning")
         return self.adb
 
     async def _connect(self, endpoint: str) -> None:
         assert self.adb is not None
         await self.adb.connect_device(endpoint)
         self._remember_endpoint(endpoint)
-        self.notify(f"Connected to {endpoint}.", markup=False)
+        self._toast(f"Connected to {endpoint}.")
         self.refresh_device()
 
     def _pair(self, endpoint: str = "") -> None:
@@ -626,7 +688,7 @@ class DroidDeckApp(App[None]):
 
         async def perform(address: str, code: str) -> None:
             await adb.pair_device(address, code)
-            self.notify(f"Paired with {address}.", markup=False)
+            self._toast(f"Paired with {address}.")
             self.refresh_device()
             try:
                 services = await adb.discover_wireless()
@@ -638,7 +700,7 @@ class DroidDeckApp(App[None]):
             if len(matches) == 1:
                 await self._connect(matches.pop())
             else:
-                self.notify("If the phone is offline, connect using its Wireless debugging address.")
+                self._toast("If the phone is offline, connect using its Wireless debugging address.")
             self.refresh_wireless()
 
         self.push_screen(PairDialog(endpoint),
@@ -671,7 +733,7 @@ class DroidDeckApp(App[None]):
         async def perform() -> None:
             endpoint = await adb.switch_usb_to_wifi()
             self._remember_endpoint(endpoint)
-            self.notify(f"Connected to {endpoint}.", markup=False)
+            self._toast(f"Connected to {endpoint}.")
             self.refresh_device()
 
         self._job("connection", perform)
@@ -680,13 +742,13 @@ class DroidDeckApp(App[None]):
         adb = self._require_adb()
         device = self.device
         if adb is None or device is None or device.usb:
-            self.notify("Select a Wi-Fi device to disconnect.", severity="warning")
+            self._toast("Select a Wi-Fi device to disconnect.", severity="warning")
             return
 
         async def perform() -> None:
             await adb.disconnect_device(device.serial)
             self._set_device(None)
-            self.notify("Wi-Fi device disconnected.")
+            self._toast("Wi-Fi device disconnected.")
             self.refresh_device()
 
         self._job("connection", perform)
@@ -700,6 +762,11 @@ class DroidDeckApp(App[None]):
 
     def action_command(self, command: str) -> None:
         tab = self.active_tab
+        if command == "rescan_or_pull":
+            if tab == "apps":
+                self.refresh_packages()
+                return
+            command = "pull"
         if command == "search":
             self.query_one("#app-search", Input).focus()
         elif command == "filter":
