@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -86,6 +87,35 @@ def test_mdns_discovery_uses_host_transport(monkeypatch):
 
     assert [service.endpoint for service in services] == ["192.168.1.10:37123"]
     assert start.await_args.args == ("adb", "mdns", "services")
+
+
+def test_repeated_cancellation_during_spawn_reaps_child(monkeypatch):
+    async def verify():
+        adb = Adb("adb")
+        started, finish = asyncio.Event(), asyncio.Event()
+        children = []
+        create = asyncio.create_subprocess_exec
+
+        async def delayed(*args, **kwargs):
+            process = await create(*args, **kwargs)
+            children.append(process)
+            started.set()
+            await finish.wait()
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed)
+        task = asyncio.create_task(adb.children.spawn(sys.executable, "-c", "import time; time.sleep(60)"))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await adb.children.close()
+        assert children[0].returncode is not None
+
+    asyncio.run(asyncio.wait_for(verify(), 10))
 
 
 def test_usb_switch_targets_usb_then_selects_wifi(monkeypatch):

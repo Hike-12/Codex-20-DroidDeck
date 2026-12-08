@@ -100,6 +100,13 @@ async def pull_file(adb: Adb, remote_path: str, local_path: str | Path) -> str:
     return await adb.run("pull", str(source), str(destination), timeout=None)
 
 
+async def _error_tail(stream: asyncio.StreamReader) -> bytes:
+    tail = b""
+    while chunk := await stream.read(4096):
+        tail = (tail + chunk)[-4096:]
+    return tail
+
+
 async def stream_logcat(adb: Adb, package: str | None = None, level: str = "V") -> AsyncIterator[str]:
     """Follow logcat at or above a priority, optionally for an active app's PIDs."""
     level = level.upper()
@@ -123,7 +130,7 @@ async def stream_logcat(adb: Adb, package: str | None = None, level: str = "V") 
     args.append(f"*:{level}")
     process = await adb.start(*args, stdin=asyncio.subprocess.DEVNULL)
     assert process.stdout is not None and process.stderr is not None
-    stderr = asyncio.create_task(process.stderr.read())
+    stderr = asyncio.create_task(_error_tail(process.stderr))
     try:
         async for raw_line in process.stdout:
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")

@@ -52,9 +52,9 @@ class FakeAdb(Adb):
 
 @pytest.fixture
 def deck(tmp_path, monkeypatch):
-    async def packages(adb, *, user_only=False):
+    async def packages(adb):
         assert adb.serial == ENDPOINT
-        return [APPS[2]] if user_only else APPS
+        return APPS, {APPS[2].name}
 
     async def files(adb, folder):
         return ["[photo].jpg"]
@@ -65,7 +65,7 @@ def deck(tmp_path, monkeypatch):
 
     stats = Telemetry(Battery(84, 31.2, "Charging", True, None, None, None, None),
                       Memory(6396313, 12582912), Storage("65G", "142G", "207G"), "POCO F6", "15", "OS2.0")
-    monkeypatch.setattr("droiddeck.app.list_packages", packages)
+    monkeypatch.setattr("droiddeck.app.read_inventory", packages)
     monkeypatch.setattr("droiddeck.app.list_files", files)
     monkeypatch.setattr("droiddeck.app.stream_logcat", logs)
     monkeypatch.setattr("droiddeck.app.read_telemetry", AsyncMock(return_value=stats))
@@ -282,14 +282,14 @@ def test_cached_filters_rescan_and_stable_cursor_after_disable(deck, monkeypatch
     names = [f"com.example.{'longname' * 14}{i:03}" for i in range(150)]
     inventory = {name: Package(name, True, Safety.CAUTION) for name in names}
 
-    async def scan(target, *, user_only=False):
-        return list(inventory.values())
+    async def scan(target):
+        return list(inventory.values()), set(inventory)
 
     async def disable(target, name):
         inventory[name] = Package(name, False, Safety.CAUTION)
 
     scans = AsyncMock(side_effect=scan)
-    monkeypatch.setattr("droiddeck.app.list_packages", scans)
+    monkeypatch.setattr("droiddeck.app.read_inventory", scans)
     monkeypatch.setattr("droiddeck.app.disable_package", disable)
 
     async def verify():
@@ -298,10 +298,10 @@ def test_cached_filters_rescan_and_stable_cursor_after_disable(deck, monkeypatch
             await app.jobs["packages"].wait()
             table = app.query_one("#packages", DataTable)
             await pilot.press("slash", "a", "escape", "f", "f", "f", "f")
-            assert scans.await_count == 2
+            assert scans.await_count == 1
             await pilot.press("r")
             await app.jobs["packages"].wait()
-            assert scans.await_count == 4
+            assert scans.await_count == 2
             table.move_cursor(row=110)
             await pilot.pause()
             table.scroll_to(y=100, animate=False, immediate=True)
@@ -363,3 +363,34 @@ def test_quit_reaps_real_streaming_child_and_batches_log_writes(deck, monkeypatc
         assert not adb.children.active
 
     asyncio.run(asyncio.wait_for(verify(), 15))
+
+
+def test_file_scroll_and_full_path_survive_pull_and_refresh(deck, monkeypatch):
+    app, _ = deck
+    files = [f"{'photo' * 20}-{i:03}.jpg" for i in range(90)]
+    monkeypatch.setattr("droiddeck.app.list_files", AsyncMock(return_value=files))
+    pull = AsyncMock()
+    monkeypatch.setattr("droiddeck.app.pull_file", pull)
+
+    async def verify():
+        async with app.run_test(size=(100, 30)) as pilot:
+            await app.jobs["telemetry"].wait()
+            await pilot.press("2")
+            await app.jobs["files"].wait()
+            table = app.query_one("#files", DataTable)
+            table.move_cursor(row=65)
+            await pilot.pause()
+            table.scroll_to(y=60, animate=False, immediate=True)
+            offset = table.scroll_offset
+            assert offset.y > 0 and table.max_scroll_x == 0
+            assert str(table.get_row_at(65)[0]).endswith("065.jpg")
+            assert "…" in str(table.get_row_at(65)[0])
+            await pilot.press("r")
+            await app.jobs["device-tool"].wait()
+            assert pull.await_args.args[1] == "/sdcard/Download/" + files[65]
+            app.refresh_files()
+            await app.jobs["files"].wait()
+            await pilot.pause()
+            assert (table.cursor_row, table.scroll_offset) == (65, offset)
+
+    asyncio.run(verify())

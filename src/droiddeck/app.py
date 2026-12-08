@@ -7,7 +7,6 @@ from contextlib import aclosing
 from datetime import datetime
 import json
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 from rich.text import Text
 from textual import on
@@ -20,7 +19,7 @@ from textual.worker import Worker
 from .adb import Adb, AdbError, Device, WirelessService, validate_endpoint
 from .packages import (
     HYPEROS_SAFETY, Package, Safety, clear_cache, disable_package, enable_package, force_stop,
-    install_apk, list_packages,
+    install_apk, read_inventory,
 )
 from .screens import ConfirmDialog, PairDialog, ValueDialog
 from .tables import InventoryTable, middle_truncate
@@ -49,7 +48,7 @@ class DroidDeckApp(App[None]):
         ("x", "command('stop')", "Force stop"), ("c", "command('clear')", "Clear"),
         ("a", "command('install')", "Install APK"), ("w", "command('usb-wifi')", "USB to Wi-Fi"),
         ("u", "command('push')", "Push"), ("r", "command('rescan_or_pull')", "Rescan / Pull"),
-        ("e", "command('export')", "Export"), ("k", "command('connect')", "Connect"),
+        ("e", "command('export')", "Export"), ("k", "command('wifi_shortcut')", "Connect"),
         ("escape", "blur_input", "Finish editing"),
     ]
 
@@ -79,6 +78,7 @@ class DroidDeckApp(App[None]):
         self.log_paused = False
         self.log_lines: deque[str] = deque(maxlen=LOG_LIMIT)
         self.pending_logs: deque[str] = deque(maxlen=LOG_LIMIT)
+        self.skipped_lines = 0
         self.log_worker: Worker[None] | None = None
         self.jobs: dict[str, Worker[None]] = {}
         self.ready = False
@@ -144,11 +144,6 @@ class DroidDeckApp(App[None]):
         self.query_one("#files", InventoryTable).add_column("Filename", width=32)
         self.query_one("#services", DataTable).add_columns("TYPE", "ADDRESS", "SERVICE")
         self.query_one("#recents", DataTable).add_column("Address")
-        if self.adb is None:
-            try:
-                self.adb = Adb()
-            except AdbError as exc:
-                self._toast(str(exc), severity="error", timeout=12)
         try:
             saved = json.loads(self.recent_path.read_text(encoding="utf-8"))
             if isinstance(saved, list):
@@ -160,7 +155,15 @@ class DroidDeckApp(App[None]):
         self._activate_tab("apps")
         self.set_interval(3, self.refresh_device)
         self.set_interval(5, self.refresh_wireless)
-        self.log_timer = self.set_interval(0.1, self._flush_logs, pause=True)
+        self.log_view = self.query_one("#log-output", RichLog)
+        self.log_timer = self.log_view.set_interval(0.1, self._flush_logs, pause=True)
+        if self.adb is None:
+            self.call_after_refresh(self._job, "startup", self._find_adb)
+        else:
+            self.refresh_device()
+
+    async def _find_adb(self) -> None:
+        self.adb = await asyncio.to_thread(Adb)
         self.refresh_device()
 
     async def on_unmount(self) -> None:
@@ -180,12 +183,6 @@ class DroidDeckApp(App[None]):
     def _set_text(self, selector: str, value: str) -> None:
         self.query_one(selector, Static).update(value)
 
-    def _selected_row(self, selector: str) -> list[Any] | None:
-        table = self.query_one(selector, DataTable)
-        if 0 <= table.cursor_row < table.row_count:
-            return table.get_row_at(table.cursor_row)
-        return None
-
     def _selected_key(self, selector: str) -> str | None:
         table = self.query_one(selector, DataTable)
         if 0 <= table.cursor_row < table.row_count:
@@ -200,7 +197,7 @@ class DroidDeckApp(App[None]):
         if action != "command":
             return True
         command = parameters[0]
-        if command == "connect" and self.reconnect_endpoint:
+        if command == "wifi_shortcut" and self.can_reconnect:
             return True
         if command in {"pair", "screenshot", "mirror"}:
             return True
@@ -208,7 +205,7 @@ class DroidDeckApp(App[None]):
             "apps": {"rescan_or_pull", "search", "filter", "space", "toggle", "stop", "clear"},
             "tools": {"rescan_or_pull", "install", "usb-wifi", "push", "pull", "filter"},
             "logs": {"space", "clear", "export"},
-            "wireless": {"connect"},
+            "wireless": {"wifi_shortcut"},
         }
         return command in allowed.get(self.active_tab, set())
 
@@ -274,7 +271,7 @@ class DroidDeckApp(App[None]):
         self.jobs[group] = self.run_worker(run, group=group)
 
     def refresh_device(self) -> None:
-        if self.adb is not None:
+        if self.is_running and self.adb is not None:
             self._job("telemetry", self._refresh_device)
 
     async def _refresh_device(self) -> None:
@@ -284,7 +281,7 @@ class DroidDeckApp(App[None]):
         if target is None or (preferred and target.serial != preferred):
             serial_at_start = self.adb.serial
             devices = [device for device in await self.adb.list_devices() if device.state == "device"]
-            if self.target is not target or self.adb.serial != serial_at_start:
+            if not self.is_running or self.target is not target or self.adb.serial != serial_at_start:
                 return
             selected = next((device for device in devices if device.serial == preferred), None)
             if preferred is None and len(devices) == 1:
@@ -296,10 +293,10 @@ class DroidDeckApp(App[None]):
         try:
             stats = await read_telemetry(target, self.last_sample)
         except AdbError:
-            if self.target is target:
+            if self.is_running and self.target is target:
                 self._mark_offline(target)
             return
-        if self.target is target:
+        if self.is_running and self.target is target:
             self.last_sample = stats
             self._show_telemetry(stats)
 
@@ -318,8 +315,13 @@ class DroidDeckApp(App[None]):
         self.reconnect_endpoint = endpoint
         self._set_device(None)
         self._set_text("#device-badge", "OFFLINE")
-        if endpoint:
+        if self.can_reconnect:
             self._set_text("#keys-global", "1–4 Tabs · k Reconnect")
+
+    @property
+    def can_reconnect(self) -> bool:
+        return bool(self.reconnect_endpoint or
+                    (self.offline_serial or "").rstrip(".").endswith("._adb-tls-connect._tcp"))
 
     def _set_device(self, device: Device | None) -> None:
         if device is None and self.device is None:
@@ -378,10 +380,10 @@ class DroidDeckApp(App[None]):
             target = self.target
 
             async def refresh() -> None:
-                packages, user_apps = await asyncio.gather(list_packages(target), list_packages(target, user_only=True))
+                packages, user_apps = await read_inventory(target)
                 if self.target is target:
                     self.packages = {package.name: package for package in packages}
-                    self.user_packages = {package.name for package in user_apps}
+                    self.user_packages = user_apps
                     self._index_packages()
 
             if previous := self.jobs.pop("packages", None):
@@ -546,6 +548,8 @@ class DroidDeckApp(App[None]):
                     async for line in stream:
                         if self.target is target and not self.log_paused:
                             self.log_lines.append(line)
+                            if len(self.pending_logs) == LOG_LIMIT:
+                                self.skipped_lines += 1
                             self.pending_logs.append(line)
                         lines_read += 1
                         if lines_read % 64 == 0:
@@ -564,10 +568,14 @@ class DroidDeckApp(App[None]):
         self.log_timer.resume()
 
     def _flush_logs(self) -> None:
-        if self.active_tab == "logs" and self.pending_logs and not self.log_paused:
+        if not self.is_running:
+            return
+        if self.pending_logs and not self.log_paused and self.active_tab == "logs":
             count = min(LOG_BATCH, len(self.pending_logs))
             batch = "\n".join(self.pending_logs.popleft() for _ in range(count))
-            self.query_one("#log-output", RichLog).write(batch)
+            self.log_view.write(batch)
+            if self.skipped_lines and self.log_worker and not self.log_worker.is_finished:
+                self._set_text("#log-status", f"Streaming · {self.skipped_lines:,} display lines skipped")
         if not self.pending_logs and (self.log_worker is None or self.log_worker.is_finished):
             self.log_timer.pause()
 
@@ -577,6 +585,7 @@ class DroidDeckApp(App[None]):
             self.log_worker = None
 
     def _clear_log(self) -> None:
+        self.skipped_lines = 0
         self.pending_logs.clear()
         self.log_lines.clear()
         self.query_one("#log-output", RichLog).clear()
@@ -630,7 +639,7 @@ class DroidDeckApp(App[None]):
         self._job("export", perform)
 
     def refresh_wireless(self) -> None:
-        if self.ready and self.active_tab == "wireless" and self.adb is not None:
+        if self.is_running and self.ready and self.active_tab == "wireless" and self.adb is not None:
             self._job("discovery", self._refresh_wireless)
 
     async def _refresh_wireless(self) -> None:
@@ -680,6 +689,20 @@ class DroidDeckApp(App[None]):
         self._remember_endpoint(endpoint)
         self._toast(f"Connected to {endpoint}.")
         self.refresh_device()
+
+    async def _reconnect(self) -> None:
+        assert self.adb is not None
+        serial = (self.offline_serial or "").rstrip(".")
+        endpoint = self.reconnect_endpoint
+        if serial.endswith("._adb-tls-connect._tcp"):
+            for service in await self.adb.discover_wireless():
+                if f"{service.name}.{service.service_type}" == serial:
+                    endpoint = service.endpoint
+                    break
+        if endpoint is None:
+            self._connect_by_address()
+        else:
+            await self._connect(endpoint)
 
     def _pair(self, endpoint: str = "") -> None:
         adb = self._require_adb()
@@ -783,12 +806,10 @@ class DroidDeckApp(App[None]):
             self._export_log()
         elif command == "pair":
             self._pair()
-        elif command == "connect":
-            endpoint = self.reconnect_endpoint
-            if endpoint:
-                self._job("connection", lambda: self._connect(endpoint))
-            else:
-                self._connect_by_address()
+        elif command == "wifi_shortcut" and self.can_reconnect:
+            self._job("connection", self._reconnect)
+        elif command in {"connect", "wifi_shortcut"}:
+            self._connect_by_address()
         elif command == "disconnect":
             self._disconnect()
         elif command == "usb-wifi":

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from droiddeck.adb import Adb, AdbError
+from droiddeck.packages import read_inventory
 from droiddeck.packages import (
     Package, Safety, clear_cache, disable_package, enable_package, force_stop, install_apk, list_packages,
     parse_package_list,
@@ -13,6 +14,17 @@ from droiddeck.packages import (
 def test_parse_package_list_accepts_android_and_rejects_non_package_lines():
     assert parse_package_list("package:android\r\n package:com.miui.analytics\nWarning\n"
                               "package:not a package\npackage:android\n") == {"android", "com.miui.analytics"}
+
+
+def test_inventory_includes_third_party_and_disabled_in_one_shell(monkeypatch):
+    adb = Adb("adb")
+    run = AsyncMock(return_value="package:android\r\n__DISABLED__\r\npackage:com.example.app\r\n"
+                                 "__THIRD_PARTY__\r\npackage:com.example.app\r\n__END__")
+    monkeypatch.setattr(adb, "run", run)
+    packages, third_party = asyncio.run(read_inventory(adb))
+    assert packages == [Package("android", True, Safety.PROTECTED), Package("com.example.app", False, Safety.CAUTION)]
+    assert third_party == {"com.example.app"}
+    assert run.await_count == 1
 
 
 def test_list_packages_combines_enabled_and_disabled(monkeypatch):

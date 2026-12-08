@@ -1,8 +1,10 @@
 import asyncio
 from unittest.mock import AsyncMock
 
-from droiddeck.adb import Adb
-from droiddeck.telemetry import Memory, Storage, parse_battery, parse_meminfo, parse_storage, read_telemetry
+import pytest
+
+from droiddeck.adb import Adb, AdbError
+from droiddeck.telemetry import Memory, Storage, parse_battery, parse_meminfo, parse_storage, parse_telemetry, read_telemetry
 
 
 BATTERY_DUMP = """Current Battery Service state:
@@ -79,3 +81,12 @@ def test_read_telemetry_uses_selected_device(monkeypatch):
     assert sample.wifi_rssi_dbm == -58
     assert asyncio.run(read_telemetry(adb, sample)) == sample
     assert len(commands) == 2 and "getprop" not in commands[1]
+
+
+def test_truncated_snapshot_and_missing_signal():
+    output = "__DROIDDECK_battery__\nlevel: 0\n__DROIDDECK_memory__\n__DROIDDECK_storage__\n__DROIDDECK_wifi__\nRSSI: -127"
+    with pytest.raises(AdbError, match="closed"):
+        parse_telemetry(output)
+    sample = parse_telemetry(output + "\n__DROIDDECK_end__")
+    assert sample.battery.percent == 0
+    assert sample.wifi_rssi_dbm is None

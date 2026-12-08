@@ -125,6 +125,7 @@ class ChildProcesses:
 
     def __init__(self) -> None:
         self.active: dict[asyncio.subprocess.Process, asyncio.Task] = {}
+        self._abandoned: set[asyncio.Task] = set()
         self.closing = False
 
     async def spawn(self, *command: str, **options) -> asyncio.subprocess.Process:
@@ -136,9 +137,10 @@ class ChildProcesses:
         try:
             process = await asyncio.shield(launch)
         except asyncio.CancelledError:
-            process = await launch
-            self.kill(process)
-            await process.communicate()
+            cleanup = asyncio.create_task(self._reap_launch(launch))
+            self._abandoned.add(cleanup)
+            cleanup.add_done_callback(self._abandoned.discard)
+            await asyncio.shield(cleanup)
             raise
         if self.closing:
             self.kill(process)
@@ -150,6 +152,14 @@ class ChildProcesses:
             waiter.add_done_callback(lambda _: self.active.pop(process, None))
         return process
 
+    async def _reap_launch(self, launch: asyncio.Task) -> None:
+        try:
+            process = await launch
+        except OSError:
+            return
+        self.kill(process)
+        await process.communicate()
+
     @staticmethod
     def kill(process: asyncio.subprocess.Process) -> None:
         if process.returncode is None:
@@ -160,6 +170,7 @@ class ChildProcesses:
 
     async def close(self) -> None:
         self.closing = True
+        await asyncio.gather(*self._abandoned)
         children = list(self.active.items())
         for process, _ in children:
             self.kill(process)
@@ -206,11 +217,7 @@ class Adb:
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(input_data), timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
+            self.children.kill(process)
             await process.communicate()
             if isinstance(exc, TimeoutError):
                 raise AdbError(f"ADB {args[0]} timed out.") from exc

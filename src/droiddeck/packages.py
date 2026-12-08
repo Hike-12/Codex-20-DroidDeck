@@ -96,9 +96,26 @@ async def list_packages(adb: Adb, *, user_only: bool = False) -> list[Package]:
         adb.shell("pm", "list", "packages", "-e", *third_party, "--user", "0"),
         adb.shell("pm", "list", "packages", "-d", *third_party, "--user", "0"),
     )
+    return _packages_from_lists(enabled, disabled)
+
+
+def _packages_from_lists(enabled: str, disabled: str) -> list[Package]:
     enabled_names, disabled_names = parse_package_list(enabled), parse_package_list(disabled)
     return [Package(name, name not in disabled_names, package_safety(name))
             for name in sorted(enabled_names | disabled_names)]
+
+
+async def read_inventory(adb: Adb) -> tuple[list[Package], set[str]]:
+    """Collect package states and third-party membership in one device shell."""
+    script = ("pm list packages -e --user 0 && echo __DISABLED__ && "
+              "pm list packages -d --user 0 && echo __THIRD_PARTY__ && "
+              "pm list packages -3 --user 0 && echo __END__")
+    output = await adb.run("shell", script)
+    sections = re.split(r"(?m)^__(?:DISABLED|THIRD_PARTY|END)__\r?$", output)
+    if len(sections) != 4:
+        raise AdbError("Incomplete package inventory.")
+    enabled, disabled, third_party, _ = sections
+    return _packages_from_lists(enabled, disabled), parse_package_list(third_party)
 
 
 async def disable_package(adb: Adb, name: str) -> str:
