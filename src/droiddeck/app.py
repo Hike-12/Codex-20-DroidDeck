@@ -17,7 +17,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, RichLog, Select, Static, TabbedContent, TabPane
 from textual.worker import Worker
 
-from .adb import Adb, AdbError, Device, WirelessService
+from .adb import Adb, AdbError, Device, WirelessService, validate_endpoint
 from .packages import (
     HYPEROS_SAFETY, Package, Safety, clear_cache, disable_package, enable_package, force_stop,
     install_apk, list_packages,
@@ -59,6 +59,9 @@ class DroidDeckApp(App[None]):
         self.adb = adb
         self.target: Adb | None = None
         self.device: Device | None = None
+        self.last_sample: Telemetry | None = None
+        self.offline_serial: str | None = None
+        self.reconnect_endpoint: str | None = None
         self.desktop = desktop if desktop is not None else Path.home() / "Desktop"
         self.recent_path = recent_path if recent_path is not None else Path.home() / ".droiddeck" / "recent-wifi.json"
         self.recent: list[str] = []
@@ -179,6 +182,8 @@ class DroidDeckApp(App[None]):
         if action != "command":
             return True
         command = parameters[0]
+        if command == "connect" and self.reconnect_endpoint:
+            return True
         if command in {"pair", "screenshot", "mirror"}:
             return True
         allowed = {
@@ -238,36 +243,57 @@ class DroidDeckApp(App[None]):
 
     async def _refresh_device(self) -> None:
         assert self.adb is not None
-        serial_at_start, target_at_start = self.adb.serial, self.target
-        preferred = serial_at_start or (self.device.serial if self.device else None)
-        try:
+        target = self.target
+        preferred = self.adb.serial or self.offline_serial
+        if target is None or (preferred and target.serial != preferred):
+            serial_at_start = self.adb.serial
             devices = [device for device in await self.adb.list_devices() if device.state == "device"]
-        except AdbError:
-            if self.target is target_at_start and self.adb.serial == serial_at_start:
-                self._set_device(None)
-            raise
-        if self.target is not target_at_start or self.adb.serial != serial_at_start:
-            return
-        selected = next((device for device in devices if device.serial == preferred), None)
-        if preferred is None and len(devices) == 1:
-            selected = devices[0]
-        self._set_device(selected)
-        if self.target is not None:
+            if self.target is not target or self.adb.serial != serial_at_start:
+                return
+            selected = next((device for device in devices if device.serial == preferred), None)
+            if preferred is None and len(devices) == 1:
+                selected = devices[0]
+            self._set_device(selected)
             target = self.target
+        if target is None:
+            return
+        try:
+            stats = await read_telemetry(target, self.last_sample)
+        except AdbError:
+            if self.target is target:
+                self._mark_offline(target)
+            return
+        if self.target is target:
+            self.last_sample = stats
+            self._show_telemetry(stats)
+
+    def _mark_offline(self, target: Adb) -> None:
+        if self.target is not target:
+            return
+        endpoint = None
+        if self.device and not self.device.usb:
             try:
-                stats = await read_telemetry(target)
-            except AdbError:
-                if self.target is target:
-                    self._set_text("#telemetry", "TELEMETRY UNAVAILABLE")
+                validate_endpoint(self.device.serial)
+            except ValueError:
+                endpoint = self.recent[0] if self.recent else None
             else:
-                if self.target is target:
-                    self._show_telemetry(stats)
+                endpoint = self.device.serial
+        self.offline_serial = target.serial
+        self.reconnect_endpoint = endpoint
+        self._set_device(None)
+        self._set_text("#device-badge", "OFFLINE")
+        if endpoint:
+            self._set_text("#keys-global", "1–4 Tabs · k Reconnect")
 
     def _set_device(self, device: Device | None) -> None:
         if device is None and self.device is None:
             return
         if device is not None and self.target is not None and device.serial == self.target.serial:
             return
+        self.last_sample = None
+        if device is not None:
+            self.offline_serial = self.reconnect_endpoint = None
+            self._set_text("#keys-global", "1–4 Tabs · p Pair Wi-Fi")
         self.device = device
         self.target = self.adb.for_device(device.serial) if device is not None and self.adb is not None else None
         for group in ("packages", "files"):
@@ -303,7 +329,8 @@ class DroidDeckApp(App[None]):
         free = stats.storage.free if stats.storage else "--"
         if free[-1:] in {"K", "M", "G", "T", "P", "E"}:
             free = f"{free[:-1]} {free[-1]}B"
-        self._set_text("#telemetry", f"BAT {battery} · RAM {memory} · FREE {free}")
+        signal = f" · {stats.wifi_rssi_dbm} dBm" if stats.wifi_rssi_dbm is not None else ""
+        self._set_text("#telemetry", f"BAT {battery} · RAM {memory} · FREE {free}{signal}")
 
     def _require_target(self) -> Adb | None:
         if self.target is None:
@@ -690,7 +717,11 @@ class DroidDeckApp(App[None]):
         elif command == "pair":
             self._pair()
         elif command == "connect":
-            self._connect_by_address()
+            endpoint = self.reconnect_endpoint
+            if endpoint:
+                self._job("connection", lambda: self._connect(endpoint))
+            else:
+                self._connect_by_address()
         elif command == "disconnect":
             self._disconnect()
         elif command == "usb-wifi":

@@ -1,10 +1,9 @@
 """Async snapshots of device identity, battery, memory, and internal storage."""
 
-import asyncio
 from dataclasses import dataclass
 import re
 
-from .adb import Adb
+from .adb import Adb, AdbError
 
 
 @dataclass(frozen=True)
@@ -40,6 +39,7 @@ class Telemetry:
     model: str | None
     android_version: str | None
     hyperos_version: str | None
+    wifi_rssi_dbm: int | None = None
 
 
 def parse_battery(output: str) -> Battery:
@@ -101,15 +101,34 @@ def parse_storage(output: str) -> Storage | None:
     return None
 
 
-async def read_telemetry(adb: Adb) -> Telemetry:
-    battery, memory, storage, model, android, hyperos, hyperos_code = await asyncio.gather(
-        adb.shell("dumpsys", "battery"),
-        adb.shell("cat", "/proc/meminfo"),
-        adb.shell("df", "-h", "/data"),
-        adb.shell("getprop", "ro.product.model"),
-        adb.shell("getprop", "ro.build.version.release"),
-        adb.shell("getprop", "ro.mi.os.version.incremental"),
-        adb.shell("getprop", "ro.mi.os.version.name"),
+_STATS = (
+    ("battery", "dumpsys battery"), ("memory", "cat /proc/meminfo"),
+    ("storage", "df -h /data"), ("wifi", "cmd wifi status 2>/dev/null"),
+)
+_IDENTITY = (
+    ("model", "getprop ro.product.model"), ("android", "getprop ro.build.version.release"),
+    ("hyperos", "getprop ro.mi.os.version.incremental"), ("os_name", "getprop ro.mi.os.version.name"),
+)
+
+
+def parse_telemetry(output: str, previous: Telemetry | None = None) -> Telemetry:
+    chunks = re.split(r"(?m)^__DROIDDECK_(\w+)__\r?$", output)
+    sections = {key: value.strip() for key, value in zip(chunks[1::2], chunks[2::2])}
+    if "end" not in sections or not all(name in sections for name, _ in _STATS):
+        raise AdbError("ADB closed before the telemetry snapshot was complete.")
+    match = re.search(r"\bRSSI:\s*(-?\d+)\b", sections["wifi"], re.IGNORECASE)
+    rssi = int(match[1]) if match else None
+    return Telemetry(
+        parse_battery(sections["battery"]), parse_meminfo(sections["memory"]),
+        parse_storage(sections["storage"]), previous.model if previous else sections.get("model") or None,
+        previous.android_version if previous else sections.get("android") or None,
+        previous.hyperos_version if previous else sections.get("hyperos") or sections.get("os_name") or None,
+        rssi if rssi is not None and -126 <= rssi < 0 else None,
     )
-    return Telemetry(parse_battery(battery), parse_meminfo(memory), parse_storage(storage),
-                     model or None, android or None, hyperos or hyperos_code or None)
+
+
+async def read_telemetry(adb: Adb, previous: Telemetry | None = None) -> Telemetry:
+    commands = _STATS if previous else _STATS + _IDENTITY
+    script = "; ".join(f"echo __DROIDDECK_{key}__; {command}" for key, command in commands)
+    output = await adb.run("shell", script + "; echo __DROIDDECK_end__", timeout=6)
+    return parse_telemetry(output, previous)

@@ -199,12 +199,13 @@ def test_disconnect_while_confirmation_is_open_invalidates_target(deck, monkeypa
             await pilot.press("down", "down", "down", "d")
             assert isinstance(app.screen, ConfirmDialog)
             adb.devices = []
+            monkeypatch.setattr("droiddeck.app.read_telemetry", AsyncMock(side_effect=AdbError("device offline")))
             app.refresh_device()
             await app.jobs["telemetry"].wait()
             await pilot.click("#confirm")
             await pilot.pause()
             assert app.target is None
-            assert str(app.query_one("#device-badge", Static).content) == "DISCONNECTED"
+            assert str(app.query_one("#device-badge", Static).content) == "OFFLINE"
             assert app.query_one("#packages", DataTable).row_count == 0
             disable.assert_not_awaited()
             await pilot.press("2", "4")
@@ -241,7 +242,7 @@ def test_log_pause_export_and_disconnect(deck, monkeypatch):
             assert next(app.desktop.glob("droiddeck-logcat-*.txt")).read_text() == "Included\n"
 
             failure = AsyncMock(side_effect=AdbError("device offline"))
-            monkeypatch.setattr(adb, "list_devices", failure)
+            monkeypatch.setattr("droiddeck.app.read_telemetry", failure)
             app.refresh_device()
             await app.jobs["telemetry"].wait()
             await pilot.pause()

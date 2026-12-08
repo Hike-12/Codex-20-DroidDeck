@@ -53,25 +53,29 @@ def test_storage_handles_android_df_and_missing_rows():
 
 def test_read_telemetry_uses_selected_device(monkeypatch):
     adb = Adb("adb", serial="192.168.1.10:40001")
-    results = {
-        "dumpsys battery": BATTERY_DUMP,
-        "cat /proc/meminfo": MEMINFO,
-        "df -h /data": STORAGE,
-        "getprop ro.product.model": "POCO X6",
-        "getprop ro.build.version.release": "15",
-        "getprop ro.mi.os.version.incremental": "",
-        "getprop ro.mi.os.version.name": "OS2.0",
-    }
+    commands = []
+    output = "\r\n".join((
+        "__DROIDDECK_battery__", BATTERY_DUMP, "__DROIDDECK_memory__", MEMINFO,
+        "__DROIDDECK_storage__", STORAGE, "__DROIDDECK_wifi__", "WifiInfo RSSI: -58, Link speed: 720Mbps",
+        "__DROIDDECK_model__", "POCO X6", "__DROIDDECK_android__", "15",
+        "__DROIDDECK_hyperos__", "__DROIDDECK_os_name__", "OS2.0", "__DROIDDECK_end__",
+    ))
 
     async def start(*args, **kwargs):
         assert args[:-1] == ("adb", "-s", adb.serial, "shell")
+        commands.append(args[-1])
         process = AsyncMock(returncode=0)
-        process.communicate.return_value = (results[args[-1]].encode(), b"")
+        process.communicate.return_value = (output.encode(), b"")
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
     sample = asyncio.run(read_telemetry(adb))
+    assert len(commands) == 1
+    assert all(cmd in commands[0] for cmd in ("dumpsys battery", "/proc/meminfo", "df -h /data", "cmd wifi status"))
     assert (sample.model, sample.android_version, sample.hyperos_version) == ("POCO X6", "15", "OS2.0")
     assert sample.battery.percent == 73
     assert sample.memory == Memory(3000000, 8000000)
     assert sample.storage == Storage("45G", "183G", "228G")
+    assert sample.wifi_rssi_dbm == -58
+    assert asyncio.run(read_telemetry(adb, sample)) == sample
+    assert len(commands) == 2 and "getprop" not in commands[1]
