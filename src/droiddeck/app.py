@@ -659,7 +659,8 @@ class DroidDeckApp(App[None]):
             table.add_row("Pair" if service.pairing else "Connect", Text(endpoint), Text(service.name), key=endpoint)
             if previous == endpoint:
                 table.move_cursor(row=table.row_count - 1, scroll=False)
-        self._set_text("#wireless-status", "" if services else "No services found. Use the address shown on the phone.")
+        self._set_text("#wireless-status", "" if services else
+                       "No devices discovered. Already paired? Press k and enter the main Wireless debugging address.")
 
     def _render_recents(self) -> None:
         table = self.query_one("#recents", DataTable)
@@ -711,19 +712,25 @@ class DroidDeckApp(App[None]):
 
         async def perform(address: str, code: str) -> None:
             await adb.pair_device(address, code)
-            self._toast(f"Paired with {address}.")
+            self._toast("Paired. Looking for the connection address.")
             self.refresh_device()
             try:
                 services = await adb.discover_wireless()
             except AdbError:
-                return
+                services = []
             host = address.rsplit(":", 1)[0]
             matches = {service.endpoint for service in services
                        if service.service_type == "_adb-tls-connect._tcp" and service.endpoint.rsplit(":", 1)[0] == host}
             if len(matches) == 1:
-                await self._connect(matches.pop())
-            else:
-                self._toast("If the phone is offline, connect using its Wireless debugging address.")
+                try:
+                    await self._connect(matches.pop())
+                except AdbError as exc:
+                    self._toast(str(exc), severity="error")
+                else:
+                    self.refresh_wireless()
+                    return
+            if not isinstance(self.screen, ModalScreen):
+                self.call_later(self._connect_by_address)
             self.refresh_wireless()
 
         self.push_screen(PairDialog(endpoint),
@@ -745,7 +752,7 @@ class DroidDeckApp(App[None]):
 
     def _connect_by_address(self) -> None:
         if self._require_adb() is not None:
-            self.push_screen(ValueDialog("Connect Wireless ADB", "Connection IP:Port", submit="Connect"),
+            self.push_screen(ValueDialog("Connect Wireless ADB", "IP address & port on the main Wireless debugging screen", submit="Connect"),
                              lambda address: self._job("connection", lambda: self._connect(address)) if address else None)
 
     def _switch_usb(self) -> None:

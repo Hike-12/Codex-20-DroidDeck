@@ -9,7 +9,7 @@ from textual.widgets import DataTable, Input, RichLog, Static
 from droiddeck.adb import Adb, AdbError, Device, WirelessService
 from droiddeck.app import DroidDeckApp
 from droiddeck.packages import Package, Safety
-from droiddeck.screens import ConfirmDialog, PairDialog
+from droiddeck.screens import ConfirmDialog, PairDialog, ValueDialog
 from droiddeck.telemetry import Battery, Memory, Storage, Telemetry
 
 
@@ -211,6 +211,31 @@ def test_disconnect_while_confirmation_is_open_invalidates_target(deck, monkeypa
             disable.assert_not_awaited()
             await pilot.press("2", "4")
             assert app.active_tab == "wireless"
+
+    asyncio.run(verify())
+
+
+def test_pair_prompts_for_connection_address_when_discovery_is_empty(deck, monkeypatch):
+    app, adb = deck
+    adb.devices = []
+    monkeypatch.setattr(adb, "discover_wireless", AsyncMock(return_value=[]))
+
+    async def verify():
+        async with app.run_test() as pilot:
+            await pilot.press("4", "p")
+            app.screen.query_one("#pair-endpoint", Input).value = PAIR_ADDRESS
+            app.screen.query_one("#pair-code", Input).value = "001234"
+            await pilot.click("#submit-pair")
+            await app.jobs["connection"].wait()
+            await pilot.pause()
+            assert adb.pair_calls == [(PAIR_ADDRESS, "001234")]
+            assert isinstance(app.screen, ValueDialog)
+            assert "main Wireless debugging screen" in app.screen.label
+            app.screen.query_one("#value", Input).value = ENDPOINT
+            await pilot.press("enter")
+            await app.jobs["connection"].wait()
+            assert adb.connect_calls == [ENDPOINT]
+            assert app.recent == [ENDPOINT]
 
     asyncio.run(verify())
 
